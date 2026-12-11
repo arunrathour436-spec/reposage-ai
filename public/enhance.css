@@ -403,16 +403,16 @@ footer.pro small{color:var(--mut);font-size:12.5px}
 }
 .pane .card.pt h3:not(:has(.cat)) { display: block !important; }
 .pane .card.pt h3 { flex-wrap: wrap; }
-/* ===== 4. Mobile Anti-Blink Fix (Desktop untouched) ===== */
+/* ===== 4. Complete Mobile Anti-Blink Fix (Desktop untouched) ===== */
 @media (max-width: 900px), (hover: none) and (pointer: coarse) {
   .inp-shell {
     animation: none !important;
     background: linear-gradient(125deg, var(--ac), var(--ac2), var(--ac3)) !important;
   }
-  .inp-shell::before, .btn.p::before, .glyph {
+  .inp-shell::before, .btn.p::before, .glyph, #bgCanvas {
     display: none !important;
   }
-  #go, .bg-orb, .bg-beam {
+  #go, .grad, .bg-orb, .bg-beam, .arc-rot, .arc-rot-rev, .wave-a, .wave-b, .prism, .pillb .dot, .hero > .wrap > * {
     animation: none !important;
   }
   .inp, .card, .feat div, .sx, .chip, .btn, .top, .tabs, .mq-r span, .wf-strip, .pillb, .status-pill, footer {
