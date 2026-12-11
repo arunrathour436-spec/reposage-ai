@@ -26,7 +26,9 @@ app.use("/api", (req, res, next) => {
 const MODELS = [...new Set([
   ...(process.env.GEMINI_MODEL ? [process.env.GEMINI_MODEL] : []),
   "gemini-3.5-flash-lite",
-  "gemini-3-flash-preview"
+  "gemini-3-flash-preview",
+  "gemini-2.5-flash",
+  "gemini-2.5-flash-lite"
 ])];
 const IGNORE =
   /(^|\/)(node_modules|dist|build|\.git|\.github|assets|images|vendor)\/|\.(png|jpg|jpeg|gif|svg|ico|lock|map|woff2?|ttf|pdf|zip)$|package-lock\.json$/i;
@@ -137,12 +139,13 @@ async function askGemini(prompt, json = true, maxTokens = 16384) {
 
   let lastReason = "Gemini is busy right now. Please try again in a minute.";
 
-  for (const model of MODELS) {
+   for (const model of MODELS) {
     for (let attempt = 1; attempt <= 2; attempt++) {
       console.log(`Gemini: ${model} attempt ${attempt}`);
+      const thinkingConfig = /^gemini-3/i.test(model) ? { thinkingLevel: "minimal" } : { thinkingBudget: 0 };
       const generationConfig = json
-        ? { responseMimeType: "application/json", maxOutputTokens: maxTokens, thinkingConfig: { thinkingLevel: "minimal" } }
-        : { maxOutputTokens: maxTokens, thinkingConfig: { thinkingLevel: "minimal" } };
+        ? { responseMimeType: "application/json", maxOutputTokens: maxTokens, thinkingConfig }
+        : { maxOutputTokens: maxTokens, thinkingConfig };
 
       let response, data;
       try {
