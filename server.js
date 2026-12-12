@@ -206,7 +206,7 @@ async function askGemini(prompt, json = true, maxTokens = 16384) {
           ? "Gemini rate limit reached. Wait 15–30 seconds and click Try again."
           : "Gemini servers are temporarily busy. Click Try again in a few seconds.";
 
-      if (response.status === 503 || (response.status === 429 && /PerDay|Daily|limit:\s*0/i.test(apiMsg))) break;
+      if (response.status === 429 && /PerDay|Daily|limit:\s*0/i.test(apiMsg)) break;
       if (attempt < 2) await sleep(getRetryDelayMs(response, data, attempt));
     }
   }

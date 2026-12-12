@@ -425,6 +425,10 @@ footer.pro small{color:var(--mut);font-size:12.5px}
   .top {
     background: var(--bg) !important;
   }
+    .dn:hover rect.box, .dn.active rect.box { filter: none !important; }
+  .de-flow { animation: none !important; }
+  .dg { background-image: none !important; }
+  .card::after, .feat div::after, .sx::after { display: none !important; }
 }
 
 /* ===== 5. Loading Name Wrap + Mobile Map Horizontal Slide ===== */
@@ -432,7 +436,14 @@ footer.pro small{color:var(--mut);font-size:12.5px}
 .ld h2, #lt, .ld p { overflow-wrap: anywhere; word-break: break-word; }
 
 html, body { overflow-x: clip; }
-.lay > *, #panes, .pane, .card { min-width: 0; max-width: 100%; }
+.lay > *:not(.tabs), #panes, .pane, .card { min-width: 0; max-width: 100%; }
+@media (max-width: 900px) {
+  .tabs {
+    max-width: none !important;
+    width: auto !important;
+    background: var(--bg) !important;
+  }
+}
 
 .dg {
   max-width: 100%;
