@@ -28,7 +28,6 @@ const MODELS = [...new Set([
   "gemini-3.5-flash-lite",
   "gemini-3-flash-preview",
   "gemini-2.5-flash",
-  "gemini-2.5-flash-lite"
 ])];
 const IGNORE =
   /(^|\/)(node_modules|dist|build|\.git|\.github|assets|images|vendor)\/|\.(png|jpg|jpeg|gif|svg|ico|lock|map|woff2?|ttf|pdf|zip)$|package-lock\.json$/i;
@@ -138,6 +137,7 @@ async function askGemini(prompt, json = true, maxTokens = 16384) {
   if (!apiKey) throw new Error("GEMINI_API_KEY is missing. Add it to your .env file.");
 
   let lastReason = "Gemini is busy right now. Please try again in a minute.";
+  let hadBusy = false;
 
    for (const model of MODELS) {
     for (let attempt = 1; attempt <= 2; attempt++) {
@@ -155,7 +155,7 @@ async function askGemini(prompt, json = true, maxTokens = 16384) {
             method: "POST",
             headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
             body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }], generationConfig }),
-            signal: AbortSignal.timeout(70000)
+            signal: AbortSignal.timeout(30000)
           }
         );
         const rawBody = await response.text();
@@ -194,12 +194,13 @@ async function askGemini(prompt, json = true, maxTokens = 16384) {
       console.warn(`Gemini ${model} failed (${response.status}): ${apiMsg}`);
 
       if (response.status === 404 || /no longer available|not found/i.test(apiMsg)) {
-        lastReason = apiMsg;
-        break;
-      }
+  if (!hadBusy) lastReason = apiMsg;
+  break;
+}
       if ([400, 401, 403].includes(response.status)) throw new Error(apiMsg);
       if (![408, 429, 500, 502, 503, 504].includes(response.status)) throw new Error(apiMsg);
-
+      
+      hadBusy = true;
       lastReason =
         response.status === 429
           ? "Gemini rate limit reached. Wait 15–30 seconds and click Try again."
@@ -245,7 +246,7 @@ async function loadRepo(owner, name) {
   const tree = await tR.json();
   const files = (tree.tree || [])
     .filter(f => f.type === "blob" && !IGNORE.test(f.path))
-    .slice(0, 160)
+    .slice(0, 110)
     .map(f => f.path);
 
   let readme = "README not available.";
@@ -275,7 +276,7 @@ Description: ${d.description || "none"}
 Main language: ${d.language || "unknown"}
 Topics: ${(d.topics || []).join(", ") || "none"}
 README:
-${readme.slice(0, 6500)}
+${readme.slice(0, 4500)}
 Dependency / manifest files:${manifests || " none found"}
 File list:
 ${files.join("\n")}`;
@@ -284,7 +285,6 @@ ${files.join("\n")}`;
   repos.set(key, out);
   return out;
 }
-
 const publicRepo = d => ({
   full_name: d.full_name,
   name: d.name,
