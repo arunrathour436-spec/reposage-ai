@@ -26,9 +26,20 @@ app.use("/api", (req, res, next) => {
 const MODELS = [...new Set([
   ...(process.env.GEMINI_MODEL ? [process.env.GEMINI_MODEL] : []),
   "gemini-3.5-flash-lite",
-  "gemini-3-flash-preview",
-  "gemini-2.5-flash",
+  "gemini-3-flash-preview"
 ])];
+const GEMINI_KEYS = [...new Set(
+  String(process.env.GEMINI_API_KEYS || process.env.GEMINI_API_KEY || "")
+    .split(",")
+    .map(s => s.trim())
+    .filter(Boolean)
+)];
+const GROQ_MODELS = [...new Set([
+  ...(process.env.GROQ_MODEL ? [process.env.GROQ_MODEL] : []),
+  "llama-3.3-70b-versatile",
+  "llama-3.1-8b-instant"
+])];
+
 const IGNORE =
   /(^|\/)(node_modules|dist|build|\.git|\.github|assets|images|vendor)\/|\.(png|jpg|jpeg|gif|svg|ico|lock|map|woff2?|ttf|pdf|zip)$|package-lock\.json$/i;
 const MANIFEST =
@@ -85,7 +96,6 @@ analyses.set = (k, v) => {
 const fileCache = new Map();
 const inFlight = new Map();
 
-/* keep memory small: the oldest items are dropped when a limit is reached */
 function capMap(map, max) {
   const _set = map.set.bind(map);
   map.set = (k, v) => {
@@ -116,100 +126,153 @@ function parseJsonSafe(raw) {
     const start = cleaned.indexOf("{");
     const end = cleaned.lastIndexOf("}");
     if (start !== -1 && end > start) return JSON.parse(cleaned.slice(start, end + 1));
-    throw new Error("Invalid JSON returned by Gemini");
+    throw new Error("Invalid JSON returned by AI");
   }
 }
 
 function getRetryDelayMs(response, data, attempt) {
   const headerSec = Number(response?.headers?.get("retry-after"));
-  if (Number.isFinite(headerSec) && headerSec > 0) return Math.min(headerSec * 1000, 8000);
+  if (Number.isFinite(headerSec) && headerSec > 0) return Math.min(headerSec * 1000, 6000);
   const details = Array.isArray(data?.error?.details) ? data.error.details : [];
   for (const d of details) {
     const m = String(d?.retryDelay || "").match(/^(\d+(?:\.\d+)?)s$/);
-    if (m) return Math.min(Math.ceil(Number(m[1]) * 1000), 8000);
+    if (m) return Math.min(Math.ceil(Number(m[1]) * 1000), 6000);
   }
-  return attempt * 1500;
+  return attempt * 1800;
 }
 
-/* ---------- Gemini helper ---------- */
+/* ---------- Groq free fallback helper ---------- */
+async function askGroq(prompt, json = true, maxTokens = 8192) {
+  const groqKey = process.env.GROQ_API_KEY;
+  if (!groqKey) return null;
+
+  for (const model of GROQ_MODELS) {
+    try {
+      console.log(`Groq fallback: ${model}`);
+      const body = {
+        model,
+        messages: json
+          ? [
+              { role: "system", content: "Return ONLY valid JSON matching the exact schema requested. No markdown." },
+              { role: "user", content: prompt }
+            ]
+          : [{ role: "user", content: prompt }],
+        max_tokens: Math.min(maxTokens, 8192),
+        ...(json ? { response_format: { type: "json_object" } } : {})
+      };
+      const r = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${groqKey}` },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(40000)
+      });
+      const data = await r.json();
+      if (!r.ok) {
+        console.warn(`Groq ${model} failed (${r.status}):`, data?.error?.message || r.status);
+        continue;
+      }
+      const text = data?.choices?.[0]?.message?.content || "";
+      if (!text) continue;
+      return json ? parseJsonSafe(text) : text.trim();
+    } catch (e) {
+      console.warn(`Groq ${model} error:`, e.message);
+    }
+  }
+  return null;
+}
+
+/* ---------- Gemini helper (multi-key + automatic Groq backup) ---------- */
 async function askGemini(prompt, json = true, maxTokens = 16384) {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) throw new Error("GEMINI_API_KEY is missing. Add it to your .env file.");
+  if (!GEMINI_KEYS.length && !process.env.GROQ_API_KEY)
+    throw new Error("GEMINI_API_KEY is missing. Add it to your .env file.");
 
   let lastReason = "Gemini is busy right now. Please try again in a minute.";
   let hadBusy = false;
 
-   for (const model of MODELS) {
-    for (let attempt = 1; attempt <= 2; attempt++) {
-      console.log(`Gemini: ${model} attempt ${attempt}`);
-      const thinkingConfig = /^gemini-3/i.test(model) ? { thinkingLevel: "minimal" } : { thinkingBudget: 0 };
-      const generationConfig = json
-        ? { responseMimeType: "application/json", maxOutputTokens: maxTokens, thinkingConfig }
-        : { maxOutputTokens: maxTokens, thinkingConfig };
+  for (const model of MODELS) {
+    for (let ki = 0; ki < GEMINI_KEYS.length; ki++) {
+      const apiKey = GEMINI_KEYS[ki];
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        console.log(`Gemini: ${model} (key ${ki + 1}) attempt ${attempt}`);
+        const generationConfig = json
+          ? { responseMimeType: "application/json", maxOutputTokens: maxTokens, thinkingConfig: { thinkingLevel: "minimal" } }
+          : { maxOutputTokens: maxTokens, thinkingConfig: { thinkingLevel: "minimal" } };
 
-      let response, data;
-      try {
-        response = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
-            body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }], generationConfig }),
-            signal: AbortSignal.timeout(30000)
+        let response, data;
+        try {
+          response = await fetch(
+            `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
+              body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }], generationConfig }),
+              signal: AbortSignal.timeout(50000)
+            }
+          );
+          const rawBody = await response.text();
+          try {
+            data = JSON.parse(rawBody);
+          } catch {
+            data = { error: { message: rawBody.slice(0, 200) } };
           }
-        );
-        const rawBody = await response.text();
-        try {
-          data = JSON.parse(rawBody);
-        } catch {
-          data = { error: { message: rawBody.slice(0, 200) } };
-        }
-      } catch (netErr) {
-        console.warn(`Gemini ${model} network/timeout error:`, netErr.message);
-        lastReason = "Connection to Gemini timed out. Please try again.";
-        if (attempt < 2) await sleep(1500);
-        continue;
-      }
-
-      if (response.ok) {
-        const candidate = data.candidates?.[0];
-        const text =
-          candidate?.content?.parts?.filter(p => !p.thought).map(p => p.text || "").join("") || "";
-        if (!text) {
-          console.warn(`Gemini ${model} empty response, finishReason:`, candidate?.finishReason);
-          lastReason = "Gemini returned an empty response. Please try again.";
+        } catch (netErr) {
+          console.warn(`Gemini ${model} network/timeout error:`, netErr.message);
+          if (!hadBusy) lastReason = "Connection to Gemini timed out. Please try again.";
+          if (attempt < 2) await sleep(1500);
           continue;
         }
-        if (!json) return text.trim();
-        try {
-          return parseJsonSafe(text);
-        } catch (parseErr) {
-          console.warn(`Gemini ${model} JSON parse failed (${candidate?.finishReason}):`, parseErr.message);
-          lastReason = "Gemini output was incomplete. Please try again.";
-          continue;
+
+        if (response.ok) {
+          const candidate = data.candidates?.[0];
+          const text =
+            candidate?.content?.parts?.filter(p => !p.thought).map(p => p.text || "").join("") || "";
+          if (!text) {
+            console.warn(`Gemini ${model} empty response, finishReason:`, candidate?.finishReason);
+            lastReason = "Gemini returned an empty response. Please try again.";
+            continue;
+          }
+          if (!json) return text.trim();
+          try {
+            return parseJsonSafe(text);
+          } catch (parseErr) {
+            console.warn(`Gemini ${model} JSON parse failed (${candidate?.finishReason}):`, parseErr.message);
+            lastReason = "Gemini output was incomplete. Please try again.";
+            continue;
+          }
         }
+
+        const apiMsg = data?.error?.message || `HTTP ${response.status}`;
+        console.warn(`Gemini ${model} (key ${ki + 1}) failed (${response.status}): ${apiMsg}`);
+
+        if (response.status === 404 || /no longer available|not found/i.test(apiMsg)) {
+          if (!hadBusy) lastReason = apiMsg;
+          ki = GEMINI_KEYS.length; // skip this dead model for all keys
+          break;
+        }
+        if ([400, 401, 403].includes(response.status)) {
+          lastReason = apiMsg;
+          break; // try next key if any
+        }
+        if (![408, 429, 500, 502, 503, 504].includes(response.status)) {
+          lastReason = apiMsg;
+          break;
+        }
+
+        hadBusy = true;
+        lastReason =
+          response.status === 429
+            ? "Gemini quota reached. Try again shortly."
+            : "Gemini servers are temporarily busy. Click Try again in a few seconds.";
+
+        if (response.status === 429 && /PerDay|Daily|limit:\s*0/i.test(apiMsg)) break; // move to next key immediately
+        if (attempt < 2) await sleep(getRetryDelayMs(response, data, attempt));
       }
-
-      const apiMsg = data?.error?.message || `HTTP ${response.status}`;
-      console.warn(`Gemini ${model} failed (${response.status}): ${apiMsg}`);
-
-      if (response.status === 404 || /no longer available|not found/i.test(apiMsg)) {
-  if (!hadBusy) lastReason = apiMsg;
-  break;
-}
-      if ([400, 401, 403].includes(response.status)) throw new Error(apiMsg);
-      if (![408, 429, 500, 502, 503, 504].includes(response.status)) throw new Error(apiMsg);
-      
-      hadBusy = true;
-      lastReason =
-        response.status === 429
-          ? "Gemini rate limit reached. Wait 15–30 seconds and click Try again."
-          : "Gemini servers are temporarily busy. Click Try again in a few seconds.";
-
-      if (response.status === 429 && /PerDay|Daily|limit:\s*0/i.test(apiMsg)) break;
-      if (attempt < 2) await sleep(getRetryDelayMs(response, data, attempt));
     }
   }
+
+  const groqOut = await askGroq(prompt, json, maxTokens);
+  if (groqOut) return groqOut;
+
   throw new Error(lastReason);
 }
 
@@ -262,9 +325,9 @@ async function loadRepo(owner, name) {
     manifestTargets.map(async p => {
       try {
         const r = await fetch(`https://raw.githubusercontent.com/${d.full_name}/${d.default_branch}/${p}`, {
-          signal: AbortSignal.timeout(10000)
+          signal: AbortSignal.timeout(8000)
         });
-        if (r.ok) return `\n--- ${p} ---\n${(await r.text()).slice(0, 2200)}`;
+        if (r.ok) return `\n--- ${p} ---\n${(await r.text()).slice(0, 2000)}`;
       } catch {}
       return "";
     })
@@ -285,6 +348,7 @@ ${files.join("\n")}`;
   repos.set(key, out);
   return out;
 }
+
 const publicRepo = d => ({
   full_name: d.full_name,
   name: d.name,
@@ -304,83 +368,7 @@ const publicRepo = d => ({
 
 const pick = (v, map, fallback) => (Object.prototype.hasOwnProperty.call(map, v) ? v : fallback);
 
-/* ---------- API: analyze ----------
-   The big guide is split into 3 smaller requests that run AT THE SAME TIME.
-   Each one writes less text, so the whole thing finishes about 2-3x faster. */
-const INTRO = (level, lang, ctx) => `You are RepoSage, the world's most patient and inspiring software teacher. Your explanations make people say "wow, now I finally get it!".
-Explain this GitHub repository for ${LEVELS[level]}
-Write ALL text values in ${LANGS[lang]}. Keep JSON keys, file paths, commands and technology names in English.
-
-${STYLE}
-
-${ctx}
-
-`;
-
-const PART_A = `Return ONLY valid JSON with exactly this shape:
-{
- "eli5": "under 60 words, zero jargon, as if talking to a curious friend: what this project is and what it does for people",
- "analogy": "a vivid real-world analogy (2-3 sentences) that makes the whole project click, e.g. compare parts of it to people or places in a restaurant, post office or school",
- "difficulty": "Beginner or Intermediate or Advanced",
- "whatItDoes": "6-8 sentences: what goes in, what the main features are, what happens behind the scenes, and what comes out. Include one tiny concrete example, like 'if you type X, the project does Y'",
- "purpose": "4-5 sentences: what problem it solves (describe life without it), who uses it, and 2 real-world situations where it helps",
- "techStack": [{"name":"","category":"Language|Framework|Database|Tool|Library|Service","why":"3 sentences: what it is in plain words, what job it does in THIS project, and what would be harder without it"}],
- "glossary": [{"term":"","meaning":"1-2 sentences in everyday words, then 'For example: ...'"}],
- "insights": {"strengths":["detailed strength with a reason"],"improvements":["detailed improvement with a reason"]},
- "suggestedQuestions": ["4 curious questions a newcomer would really ask about this repo"]
-}
-Counts: 4-8 techStack, 8-12 glossary, 3-4 strengths, 3-4 improvements, 4 suggestedQuestions.
-No markdown symbols.`;
-
-const PART_B = `Return ONLY valid JSON with exactly this shape:
-{
- "folderMap": [{"folder":"top-level folder name or root","purpose":"2-3 sentences with a 'think of it as ...' comparison","keyFiles":["1-3 real file paths inside it"]}],
- "architecture": {"overview":"4-5 sentences: the big picture of how all parts work together, as a short story",
-   "parts":[{"name":"","role":"3 sentences: what this part does, how it talks to the other parts, and a tiny example","files":["real paths from the file list"]}],
-   "flow":["each item: one friendly sentence telling what happens at that moment AND which file or part does it, from the very start to the final result"]},
- "diagram": {
-   "nodes":[{"id":"short_id","label":"clear name (2-3 words)","sublabel":"main file or short role","kind":"client|server|data|external|tool","description":"3 simple sentences: what this block is, what it does, and why the project needs it","files":["1-3 real paths from the file list"]}],
-   "edges":[{"from":"id","to":"id","label":"simple action (2-3 words)"}]
- }
-}
-Counts: 3-6 folderMap, 4-6 parts, 6-8 flow, diagram 6-9 well-connected nodes forming a clear left-to-right map.
-Use only real file paths from the file list. No markdown symbols.`;
-
-const PART_C = `Return ONLY valid JSON with exactly this shape:
-{
- "keyFiles": [{"path":"must be in the file list","role":"2-3 word label","explain":"4 sentences: what is inside this file, when you would open it, how it connects to other files, and whether a beginner can safely edit it"}],
- "howToRun": [{"title":"","detail":"say what this step does and why it is needed, in 2 sentences, so even a first-timer can follow along","command":"command or empty string"}],
- "roadmap": [{"title":"","detail":"3 sentences: what to read or try, why it helps, and roughly how long it takes"}],
- "tryThis": [{"title":"hands-on mini experiment","detail":"exact, safe, beginner-friendly instructions with the expected result"}]
-}
-Counts: 6-10 keyFiles, 4-7 howToRun, 5-7 roadmap, 3 tryThis.
-Use only real file paths from the file list. No markdown symbols.`;
-
-async function buildAnalysis(R, level, lang) {
-  const intro = INTRO(level, lang, R.ctx);
-  const run = (part, max) => {
-    const prompt = intro + part;
-    return askGemini(prompt, true, max).catch(() => askGemini(prompt, true, max)); // one extra try per part
-  };
-  const t0 = Date.now();
-  const [a, b, c] = await Promise.all([run(PART_A, 7000), run(PART_B, 7000), run(PART_C, 6000)]);
-  console.log(`Analysis of ${R.key} built in ${((Date.now() - t0) / 1000).toFixed(1)}s (3 parallel Gemini calls)`);
-  const out = { ...a, ...b, ...c };
-  if (!out.eli5 || !out.architecture || !Array.isArray(out.keyFiles))
-    throw new Error("Gemini returned an incomplete guide. Please click Try again.");
-  return out;
-}
-
-/* After the main guide is sent, quietly prepare the Story tabs so they open instantly */
-function prewarmExtras(key, level, lang) {
-  if (process.env.PREWARM === "0") return;
-  const base = `http://127.0.0.1:${process.env.PORT || 3000}`;
-  const body = JSON.stringify({ repo: key, level, lang });
-  const post = p => fetch(base + p, { method: "POST", headers: { "Content-Type": "application/json" }, body }).catch(() => {});
-  // the Story guide tab is already requested by the page itself, so only warm the second tab
-  setTimeout(() => post("/api/story"), 12000);
-}
-
+/* ---------- API: analyze ---------- */
 app.post("/api/analyze", async (req, res) => {
   try {
     const url = String(req.body.url || "").trim();
@@ -396,7 +384,41 @@ app.post("/api/analyze", async (req, res) => {
 
     if (!analysis) {
       analysis = await dedupe(ak, async () => {
-        const out = await buildAnalysis(R, level, lang);
+        const prompt = `You are RepoSage, the world's most patient and inspiring software teacher. Your explanations make people say "wow, now I finally get it!".
+Explain this GitHub repository for ${LEVELS[level]}
+Write ALL text values in ${LANGS[lang]}. Keep JSON keys, file paths, commands and technology names in English.
+
+${STYLE}
+
+${R.ctx}
+
+Return ONLY valid JSON with exactly this shape:
+{
+ "eli5": "under 60 words, zero jargon, as if talking to a curious friend: what this project is and what it does for people",
+ "analogy": "a vivid real-world analogy (2-3 sentences) that makes the whole project click, e.g. compare parts of it to people or places in a restaurant, post office or school",
+ "difficulty": "Beginner or Intermediate or Advanced",
+ "whatItDoes": "6-8 sentences: what goes in, what the main features are, what happens behind the scenes, and what comes out. Include one tiny concrete example, like 'if you type X, the project does Y'",
+ "purpose": "4-5 sentences: what problem it solves (describe life without it), who uses it, and 2 real-world situations where it helps",
+ "techStack": [{"name":"","category":"Language|Framework|Database|Tool|Library|Service","why":"3 sentences: what it is in plain words, what job it does in THIS project, and what would be harder without it"}],
+ "folderMap": [{"folder":"top-level folder name or root","purpose":"2-3 sentences with a 'think of it as ...' comparison","keyFiles":["1-3 real file paths inside it"]}],
+ "architecture": {"overview":"4-5 sentences: the big picture of how all parts work together, as a short story",
+   "parts":[{"name":"","role":"3 sentences: what this part does, how it talks to the other parts, and a tiny example","files":["real paths from the file list"]}],
+   "flow":["each item: one friendly sentence telling what happens at that moment AND which file or part does it, from the very start to the final result"]},
+ "diagram": {
+   "nodes":[{"id":"short_id","label":"clear name (2-3 words)","sublabel":"main file or short role","kind":"client|server|data|external|tool","description":"3 simple sentences: what this block is, what it does, and why the project needs it","files":["1-3 real paths from the file list"]}],
+   "edges":[{"from":"id","to":"id","label":"simple action (2-3 words)"}]
+ },
+ "keyFiles": [{"path":"must be in the file list","role":"2-3 word label","explain":"4 sentences: what is inside this file, when you would open it, how it connects to other files, and whether a beginner can safely edit it"}],
+ "howToRun": [{"title":"","detail":"say what this step does and why it is needed, in 2 sentences, so even a first-timer can follow along","command":"command or empty string"}],
+ "roadmap": [{"title":"","detail":"3 sentences: what to read or try, why it helps, and roughly how long it takes"}],
+ "tryThis": [{"title":"hands-on mini experiment","detail":"exact, safe, beginner-friendly instructions with the expected result"}],
+ "glossary": [{"term":"","meaning":"1-2 sentences in everyday words, then 'For example: ...'"}],
+ "insights": {"strengths":["detailed strength with a reason"],"improvements":["detailed improvement with a reason"]},
+ "suggestedQuestions": ["4 curious questions a newcomer would really ask about this repo"]
+}
+Counts: 4-8 techStack, 3-6 folderMap, 4-6 parts, 6-8 flow, diagram 6-9 well-connected nodes forming a clear left-to-right map, 6-10 keyFiles, 4-7 howToRun, 5-7 roadmap, 3 tryThis, 8-12 glossary, 3-4 strengths, 3-4 improvements, 4 suggestedQuestions.
+No markdown symbols.`;
+        const out = await askGemini(prompt, true, 16384);
         analyses.set(ak, out);
         return out;
       });
@@ -410,7 +432,6 @@ app.post("/api/analyze", async (req, res) => {
       analysis,
       meta: { level, lang }
     });
-    prewarmExtras(R.key, level, lang);
   } catch (err) {
     console.error("Analyze error:", err.message);
     res.status(500).json({ error: err.message });
@@ -455,7 +476,6 @@ Use only real file paths from the file list. No markdown symbols.`,
           true,
           12000
         );
-        // make the quiz safe for the frontend
         result.quiz = (Array.isArray(result.quiz) ? result.quiz : [])
           .filter(q => q && q.q && Array.isArray(q.options) && q.options.length >= 2)
           .map(q => {
@@ -611,22 +631,5 @@ app.listen(PORT, "0.0.0.0", () => {
   console.log(` Laptop : http://localhost:${PORT}`);
   console.log(" Phone  : http://<your-laptop-ip>:" + PORT + "  (same WiFi)");
   console.log("--------------------------------");
-  console.log("Gemini API key loaded:", !!process.env.GEMINI_API_KEY);
-  setTimeout(warmup, 2500);
+  console.log("Gemini keys loaded:", GEMINI_KEYS.length, "| Groq backup:", !!process.env.GROQ_API_KEY);
 });
-
-/* Optional: put WARM_REPOS=expressjs/express,pallets/flask in .env to have them ready before the demo */
-async function warmup() {
-  const list = String(process.env.WARM_REPOS || "").split(",").map(s => s.trim()).filter(Boolean);
-  for (const r of list) {
-    try {
-      await fetch(`http://127.0.0.1:${process.env.PORT || 3000}/api/analyze`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url: `https://github.com/${r}`, level: "beginner", lang: "en" })
-      });
-      console.log("Warmed up:", r);
-    } catch {}
-    await sleep(8000);
-  }
-}
