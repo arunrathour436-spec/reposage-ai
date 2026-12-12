@@ -428,7 +428,7 @@ footer.pro small{color:var(--mut);font-size:12.5px}
 }
 
 /* ===== 5. Loading Name Wrap + Mobile Map Horizontal Slide ===== */
-.ld-top > div { min-width: 0; flex: 1; }
+.ld-top > div:not(.ld-orb) { min-width: 0; flex: 1; }
 .ld h2, #lt, .ld p { overflow-wrap: anywhere; word-break: break-word; }
 
 html, body { overflow-x: clip; }
